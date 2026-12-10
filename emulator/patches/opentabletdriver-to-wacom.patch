@@ -1,0 +1,630 @@
+diff --git a/hw/usb/dev-wacom.c b/hw/usb/dev-wacom.c
+index 895edcc17e..fc03a698fb 100644
+--- a/hw/usb/dev-wacom.c
++++ b/hw/usb/dev-wacom.c
+@@ -27,11 +27,17 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "ui/console.h"
+ #include "hw/usb/usb.h"
+ #include "hw/usb/hid.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "chardev/char-fe.h"
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
++#include "qapi/error.h"
+ #include "desc.h"
+ #include "qom/object.h"
+ 
+@@ -39,19 +45,48 @@
+ #define WACOM_GET_REPORT    0x2101
+ #define WACOM_SET_REPORT    0x2109
+ 
++#define WACOM_MAX_X         5040
++#define WACOM_MAX_Y         3780
++
++/* OpenTabletDriver socket protocol */
++#define WACOM_SOCK_MAGIC    0x57 /* 'W' */
++#define WACOM_SOCK_PKT_LEN  7
++#define WACOM_PROX_TIMEOUT_MS 200
++#define WACOM_DEFAULT_SOCK  "socket,path=/tmp/otd-wacom.sock,server=on,wait=off"
++
++#define WACOM_LOG(fmt, ...) \
++    qemu_log_mask(LOG_GUEST_ERROR, "usb-wacom: " fmt "\n", ##__VA_ARGS__)
++
+ struct USBWacomState {
+     USBDevice dev;
+     USBEndpoint *intr;
+-    QemuInputHandlerState *hs;
+-    int axis[INPUT_AXIS__MAX];
+-    int dz;
+-    bool btns[INPUT_BUTTON__MAX];
++    CharFrontend cs;
++    bool own_chr;
++    QEMUTimer *prox_timer;
++
++    /* Socket input state */
++    uint8_t rx_buf[WACOM_SOCK_PKT_LEN];
++    int rx_len;
++    bool sock_active;
++    bool sock_in_prox;
++    uint16_t sock_x;
++    uint16_t sock_y;
++    int8_t sock_pressure;
++    uint8_t sock_buttons;
++    bool sock_prev_valid;
++    int sock_prev_x;
++    int sock_prev_y;
++    int sock_dx;
++    int sock_dy;
++
+     enum {
+         WACOM_MODE_HID = 1,
+         WACOM_MODE_WACOM = 2,
+     } mode;
+     uint8_t idle;
+     int changed;
++    uint64_t in_polls;
++    uint64_t nak_polls;
+ };
+ 
+ #define TYPE_USB_WACOM "usb-wacom-tablet"
+@@ -188,159 +223,200 @@ static const USBDesc desc_wacom = {
+     .str  = desc_strings,
+ };
+ 
+-static void usb_wacom_input_event(DeviceState *dev, QemuConsole *src,
+-                                  QemuInputEvent *evt)
++static void usb_wacom_log_hex(const char *tag, const uint8_t *buf, int len)
+ {
+-    USBWacomState *s = USB_WACOM(dev);
++    GString *s = g_string_new(NULL);
++    int cap = MIN(len, 32);
+ 
+-    switch (evt->type) {
+-    case INPUT_EVENT_KIND_BTN:
+-        if (evt->btn.down) {
+-            if (evt->btn.button == INPUT_BUTTON_WHEEL_UP) {
+-                s->dz--;
+-            } else if (evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) {
+-                s->dz++;
+-            }
+-        }
+-        s->btns[evt->btn.button] = evt->btn.down;
+-        break;
+-    case INPUT_EVENT_KIND_ABS:
+-        s->axis[evt->abs.axis] = evt->abs.value;
+-        break;
+-    case INPUT_EVENT_KIND_REL:
+-        s->axis[evt->rel.axis] += evt->rel.value;
+-        break;
+-    default:
+-        break;
++    for (int i = 0; i < cap; i++) {
++        g_string_append_printf(s, "%02x%s", buf[i], (i + 1 < cap) ? " " : "");
++    }
++    if (len > cap) {
++        g_string_append(s, " ...");
+     }
++    WACOM_LOG("%s (len=%d): %s", tag, len, s->str);
++    g_string_free(s, TRUE);
+ }
+ 
+-static void usb_wacom_input_sync(DeviceState *dev)
++static void usb_wacom_prox_timeout(void *opaque)
+ {
+-    USBWacomState *s = USB_WACOM(dev);
++    USBWacomState *s = opaque;
+ 
+-    s->changed = 1;
+-    usb_wakeup(s->intr, 0);
++    if (!s->sock_active || !s->sock_in_prox) {
++        return;
++    }
++
++    if (s->sock_buttons == 0 && s->sock_pressure <= -127) {
++        s->sock_in_prox = false;
++        s->sock_prev_valid = false;
++        s->changed = 1;
++        usb_wakeup(s->intr, 0);
++    } else {
++        timer_mod(s->prox_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + WACOM_PROX_TIMEOUT_MS);
++    }
+ }
+ 
+-static inline int int_clamp(int val, int vmin, int vmax)
++static void usb_wacom_parse_packet(USBWacomState *s, const uint8_t *pkt)
+ {
+-    if (val < vmin)
+-        return vmin;
+-    else if (val > vmax)
+-        return vmax;
+-    else
+-        return val;
++    uint16_t x = pkt[1] | ((uint16_t)pkt[2] << 8);
++    uint16_t y = pkt[3] | ((uint16_t)pkt[4] << 8);
++    int8_t pressure = (int8_t)pkt[5];
++    uint8_t buttons = pkt[6];
++
++    x = MIN(x, WACOM_MAX_X);
++    y = MIN(y, WACOM_MAX_Y);
++
++    s->sock_x = x;
++    s->sock_y = y;
++    s->sock_pressure = pressure;
++    s->sock_buttons = buttons;
++    s->sock_active = true;
++    s->sock_in_prox = true;
++
++    if (s->mode == WACOM_MODE_HID) {
++        int scaled_x = x / 4;
++        int scaled_y = y / 4;
++        if (s->sock_prev_valid) {
++            s->sock_dx += scaled_x - s->sock_prev_x;
++            s->sock_dy += scaled_y - s->sock_prev_y;
++        }
++        s->sock_prev_x = scaled_x;
++        s->sock_prev_y = scaled_y;
++        s->sock_prev_valid = true;
++    }
++
++    timer_mod(s->prox_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + WACOM_PROX_TIMEOUT_MS);
++    s->changed = 1;
+ }
+ 
+-static void usb_wacom_register_input_handler(USBWacomState *s, bool absolute)
++static int usb_wacom_chr_can_read(void *opaque)
+ {
+-    static const QemuInputHandler usb_wacom_abs_handler = {
+-        .name  = "QEMU PenPartner tablet",
+-        .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+-        .event = usb_wacom_input_event,
+-        .sync  = usb_wacom_input_sync,
+-    };
+-
+-    static const QemuInputHandler usb_wacom_rel_handler = {
+-        .name  = "QEMU PenPartner tablet",
+-        .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_REL,
+-        .event = usb_wacom_input_event,
+-        .sync  = usb_wacom_input_sync,
+-    };
+-
+-    const QemuInputHandler *h = absolute ?
+-        &usb_wacom_abs_handler : &usb_wacom_rel_handler;
+-
+-    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
+-
+-    s->hs = qemu_input_handler_register(DEVICE(s), h);
+-    qemu_input_handler_activate(s->hs);
++    return 4096;
+ }
+ 
+-static int usb_mouse_poll(USBWacomState *s, uint8_t *buf, int len)
++static void usb_wacom_chr_read(void *opaque, const uint8_t *buf, int size)
+ {
+-    int dx, dy, dz, b, l;
+-
+-    if (!s->hs) {
+-        usb_wacom_register_input_handler(s, false);
+-    }
++    USBWacomState *s = opaque;
+ 
+-    dx = int_clamp(s->axis[INPUT_AXIS_X], -128, 127);
+-    dy = int_clamp(s->axis[INPUT_AXIS_Y], -128, 127);
+-    dz = int_clamp(s->dz, -128, 127);
++    for (int i = 0; i < size; i++) {
++        uint8_t byte = buf[i];
+ 
+-    s->axis[INPUT_AXIS_X] -= dx;
+-    s->axis[INPUT_AXIS_Y] -= dy;
+-    s->dz -= dz;
++        if (s->rx_len == 0 && byte != WACOM_SOCK_MAGIC) {
++            continue;
++        }
+ 
+-    b = 0;
+-    if (s->btns[INPUT_BUTTON_LEFT]) {
+-        b |= 0x01;
++        s->rx_buf[s->rx_len++] = byte;
++        if (s->rx_len == WACOM_SOCK_PKT_LEN) {
++            usb_wacom_parse_packet(s, s->rx_buf);
++            s->rx_len = 0;
++        }
+     }
+-    if (s->btns[INPUT_BUTTON_RIGHT]) {
+-        b |= 0x02;
++
++    if (s->changed) {
++        usb_wakeup(s->intr, 0);
+     }
+-    if (s->btns[INPUT_BUTTON_MIDDLE]) {
+-        b |= 0x04;
++}
++
++static void usb_wacom_chr_event(void *opaque, QEMUChrEvent event)
++{
++    USBWacomState *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        s->rx_len = 0;
++        s->sock_prev_valid = false;
++        s->sock_dx = 0;
++        s->sock_dy = 0;
++        WACOM_LOG("socket client connected");
++        break;
++    case CHR_EVENT_CLOSED:
++        timer_del(s->prox_timer);
++        s->rx_len = 0;
++        s->sock_active = false;
++        s->sock_in_prox = false;
++        s->sock_prev_valid = false;
++        s->sock_dx = 0;
++        s->sock_dy = 0;
++        s->sock_pressure = -127;
++        s->sock_buttons = 0;
++        s->changed = 1;
++        usb_wakeup(s->intr, 0);
++        WACOM_LOG("socket client disconnected");
++        break;
++    default:
++        break;
+     }
++}
++
++static int usb_mouse_poll(USBWacomState *s, uint8_t *buf, int len)
++{
++    int dx = 0, dy = 0, b = 0, l;
+ 
+     if (len < 3) {
+         return 0;
+     }
+ 
++    memset(buf, 0, len);
++
++    if (s->sock_active && s->sock_in_prox) {
++        dx = CLAMP(s->sock_dx, -127, 127);
++        dy = CLAMP(s->sock_dy, -127, 127);
++        s->sock_dx -= dx;
++        s->sock_dy -= dy;
++        b = s->sock_buttons & 0x07;
++        if (s->sock_dx != 0 || s->sock_dy != 0) {
++            s->changed = 1;
++        }
++    }
++
+     buf[0] = b;
+-    buf[1] = dx;
+-    buf[2] = dy;
++    buf[1] = (uint8_t)(int8_t)dx;
++    buf[2] = (uint8_t)(int8_t)dy;
+     l = 3;
+     if (len >= 4) {
+-        buf[3] = dz;
++        buf[3] = 0;
+         l = 4;
+     }
++
+     return l;
+ }
+ 
+ static int usb_wacom_poll(USBWacomState *s, uint8_t *buf, int len)
+ {
+-    int b, x, y;
+-
+-    if (!s->hs) {
+-        usb_wacom_register_input_handler(s, true);
+-    }
+-
+-    b = 0;
+-    if (s->btns[INPUT_BUTTON_LEFT]) {
+-        b |= 0x01;
+-    }
+-    if (s->btns[INPUT_BUTTON_RIGHT]) {
+-        b |= 0x40;
+-    }
+-    if (s->btns[INPUT_BUTTON_MIDDLE]) {
+-        b |= 0x20; /* eraser */
+-    }
++    uint16_t x = s->sock_x;
++    uint16_t y = s->sock_y;
++    uint8_t status = 0x00; /* out of proximity by default */
++    int8_t pressure = -127;
+ 
+     if (len < 7) {
+         return 0;
+     }
+ 
+-    x = qemu_input_scale_axis(s->axis[INPUT_AXIS_X],
+-                              INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX,
+-                              0, 5040);
+-    y = qemu_input_scale_axis(s->axis[INPUT_AXIS_Y],
+-                              INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX,
+-                              0, 3780);
++    memset(buf, 0, len);
+ 
+-    buf[0] = s->mode;
+-    buf[5] = 0x00 | (b & 0xf0);
++    if (s->sock_active && s->sock_in_prox) {
++        pressure = s->sock_pressure;
++        status = 0x80; /* in proximity */
++        if (s->sock_buttons & 0x01) {
++            status |= 0x10; /* tip / left */
++        }
++        if (s->sock_buttons & 0x02) {
++            status |= 0x40; /* barrel / right */
++        }
++        if (s->sock_buttons & 0x04) {
++            status |= 0x20; /* eraser / middle */
++        }
++    }
++
++    buf[0] = WACOM_MODE_WACOM;
+     buf[1] = x & 0xff;
+-    buf[2] = x >> 8;
++    buf[2] = (x >> 8) & 0xff;
+     buf[3] = y & 0xff;
+-    buf[4] = y >> 8;
+-    if (b & 0x3f) {
+-        buf[6] = 0;
+-    } else {
+-        buf[6] = (unsigned char) -127;
+-    }
++    buf[4] = (y >> 8) & 0xff;
++    buf[5] = status;
++    buf[6] = (uint8_t)pressure;
+ 
+     return 7;
+ }
+@@ -349,60 +425,101 @@ static void usb_wacom_handle_reset(USBDevice *dev)
+ {
+     USBWacomState *s = USB_WACOM(dev);
+ 
+-    memset(s->axis, 0, sizeof(s->axis));
+-    memset(s->btns, 0, sizeof(s->btns));
+-    s->dz = 0;
++    WACOM_LOG("reset (prev mode=%d)", s->mode);
++    s->sock_dx = 0;
++    s->sock_dy = 0;
++    s->sock_prev_valid = false;
+     s->mode = WACOM_MODE_HID;
+-    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
++    s->idle = 0;
++    s->changed = 0;
++    s->in_polls = 0;
++    s->nak_polls = 0;
+ }
+ 
+ static void usb_wacom_handle_control(USBDevice *dev, USBPacket *p,
+                int request, int value, int index, int length, uint8_t *data)
+ {
+-    USBWacomState *s = (USBWacomState *) dev;
++    USBWacomState *s = USB_WACOM(dev);
+     int ret;
+ 
++    WACOM_LOG("ctrl req=0x%04x val=0x%04x idx=0x%04x len=%d mode=%d",
++              request, value, index, length, s->mode);
++
+     ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
+     if (ret >= 0) {
++        WACOM_LOG("  -> handled by usb_desc (actual=%d)", p->actual_length);
+         return;
+     }
+ 
+     switch (request) {
++    case HID_GET_PROTOCOL:
++        data[0] = (s->mode == WACOM_MODE_HID) ? 0 : 1;
++        p->actual_length = 1;
++        WACOM_LOG("  -> HID_GET_PROTOCOL proto=%u", data[0]);
++        break;
++    case HID_SET_PROTOCOL:
++        WACOM_LOG("  -> HID_SET_PROTOCOL val=0x%04x", value);
++        if (value == 0) {
++            s->mode = WACOM_MODE_HID;
++            s->sock_prev_valid = false;
++            s->sock_dx = 0;
++            s->sock_dy = 0;
++        } else {
++            s->mode = WACOM_MODE_WACOM;
++            s->changed = 1;
++        }
++        break;
+     case InterfaceRequest | USB_REQ_GET_DESCRIPTOR:
+         switch (value >> 8) {
+         case 0x22:
+-                memcpy(data, qemu_wacom_hid_report_descriptor,
+-                       sizeof(qemu_wacom_hid_report_descriptor));
+-                p->actual_length = sizeof(qemu_wacom_hid_report_descriptor);
++            memcpy(data, qemu_wacom_hid_report_descriptor,
++                   sizeof(qemu_wacom_hid_report_descriptor));
++            p->actual_length = sizeof(qemu_wacom_hid_report_descriptor);
++            WACOM_LOG("  -> HID report descriptor (len=%d)", p->actual_length);
+             break;
+         default:
++            WACOM_LOG("  -> GET_DESCRIPTOR unhandled type 0x%02x", value >> 8);
+             return;
+         }
+         break;
+     case WACOM_SET_REPORT:
+-        g_clear_pointer(&s->hs, qemu_input_handler_unregister);
+         s->mode = data[0];
++        s->sock_prev_valid = false;
++        s->sock_dx = 0;
++        s->sock_dy = 0;
++        s->changed = 1;
++        usb_wacom_log_hex("  -> WACOM_SET_REPORT data", data, length);
++        WACOM_LOG("  -> mode set to %d", s->mode);
+         break;
+     case WACOM_GET_REPORT:
++        memset(data, 0, length);
+         data[0] = 0;
+         data[1] = s->mode;
+         p->actual_length = 2;
++        WACOM_LOG("  -> WACOM_GET_REPORT mode=%d", s->mode);
+         break;
+     /* USB HID requests */
+     case HID_GET_REPORT:
+-        if (s->mode == WACOM_MODE_HID)
++        memset(data, 0, length);
++        if (s->mode == WACOM_MODE_HID) {
+             p->actual_length = usb_mouse_poll(s, data, length);
+-        else if (s->mode == WACOM_MODE_WACOM)
++        } else if (s->mode == WACOM_MODE_WACOM) {
+             p->actual_length = usb_wacom_poll(s, data, length);
++        }
++        usb_wacom_log_hex("  -> HID_GET_REPORT", data, p->actual_length);
+         break;
+     case HID_GET_IDLE:
+         data[0] = s->idle;
+         p->actual_length = 1;
++        WACOM_LOG("  -> HID_GET_IDLE idle=%u", s->idle);
+         break;
+     case HID_SET_IDLE:
+         s->idle = (uint8_t) (value >> 8);
++        WACOM_LOG("  -> HID_SET_IDLE idle=%u", s->idle);
+         break;
+     default:
++        WACOM_LOG("  -> STALL on req=0x%04x val=0x%04x idx=0x%04x len=%d",
++                  request, value, index, length);
+         p->status = USB_RET_STALL;
+         break;
+     }
+@@ -410,48 +527,110 @@ static void usb_wacom_handle_control(USBDevice *dev, USBPacket *p,
+ 
+ static void usb_wacom_handle_data(USBDevice *dev, USBPacket *p)
+ {
+-    USBWacomState *s = (USBWacomState *) dev;
+-    g_autofree uint8_t *buf = g_malloc(p->iov.size);
++    USBWacomState *s = USB_WACOM(dev);
++    g_autofree uint8_t *buf = g_malloc0(p->iov.size);
+     int len = 0;
+ 
+     switch (p->pid) {
+     case USB_TOKEN_IN:
+         if (p->ep->nr == 1) {
++            s->in_polls++;
+             if (!(s->changed || s->idle)) {
++                s->nak_polls++;
++                if (s->nak_polls == 1 || (s->nak_polls % 500) == 0) {
++                    WACOM_LOG("EP1 IN NAK (mode=%d, nak_total=%" PRIu64 ")",
++                              s->mode, s->nak_polls);
++                }
+                 p->status = USB_RET_NAK;
+                 return;
+             }
+             s->changed = 0;
+-            if (s->mode == WACOM_MODE_HID)
++            if (s->mode == WACOM_MODE_HID) {
+                 len = usb_mouse_poll(s, buf, p->iov.size);
+-            else if (s->mode == WACOM_MODE_WACOM)
++            } else if (s->mode == WACOM_MODE_WACOM) {
+                 len = usb_wacom_poll(s, buf, p->iov.size);
++            }
+             usb_packet_copy(p, buf, len);
++            if (s->in_polls <= 25 || (s->in_polls % 100) == 0) {
++                usb_wacom_log_hex("EP1 IN pkt", buf, len);
++            }
+             break;
+         }
+         /* Fall through.  */
+     case USB_TOKEN_OUT:
+     default:
++        WACOM_LOG("data STALL pid=0x%x ep=%d size=%zu",
++                  p->pid, p->ep ? p->ep->nr : -1, p->iov.size);
+         p->status = USB_RET_STALL;
+     }
+ }
+ 
+ static void usb_wacom_unrealize(USBDevice *dev)
+ {
+-    USBWacomState *s = (USBWacomState *) dev;
++    USBWacomState *s = USB_WACOM(dev);
+ 
+-    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
++    WACOM_LOG("unrealize (polls=%" PRIu64 ", naks=%" PRIu64 ")",
++              s->in_polls, s->nak_polls);
++    if (s->prox_timer) {
++        timer_free(s->prox_timer);
++        s->prox_timer = NULL;
++    }
++    qemu_chr_fe_set_handlers(&s->cs, NULL, NULL, NULL, NULL, NULL, NULL, false);
++    if (s->own_chr) {
++        qemu_chr_fe_deinit(&s->cs, true);
++        s->own_chr = false;
++    }
+ }
+ 
+ static void usb_wacom_realize(USBDevice *dev, Error **errp)
+ {
+     USBWacomState *s = USB_WACOM(dev);
++    Error *local_err = NULL;
++
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
+     s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
+-    s->changed = 1;
++    s->mode = WACOM_MODE_HID;
++    s->sock_pressure = -127;
++    s->sock_in_prox = false;
++    s->prox_timer = timer_new_ms(QEMU_CLOCK_REALTIME, usb_wacom_prox_timeout, s);
++
++    if (!qemu_chr_fe_backend_connected(&s->cs)) {
++        g_autofree char *label = g_strdup_printf("usb-wacom-%p", s);
++        Chardev *chr = qemu_chr_new(label, WACOM_DEFAULT_SOCK, NULL);
++        if (chr) {
++            if (qemu_chr_fe_init(&s->cs, chr, &local_err)) {
++                s->own_chr = true;
++            } else {
++                object_unparent(OBJECT(chr));
++            }
++        } else {
++            WACOM_LOG("failed to create default chardev (%s)",
++                      WACOM_DEFAULT_SOCK);
++        }
++        if (local_err) {
++            WACOM_LOG("default socket init failed: %s",
++                      error_get_pretty(local_err));
++            error_free(local_err);
++        }
++    }
++
++    if (qemu_chr_fe_backend_connected(&s->cs)) {
++        qemu_chr_fe_set_handlers(&s->cs,
++                                 usb_wacom_chr_can_read,
++                                 usb_wacom_chr_read,
++                                 usb_wacom_chr_event,
++                                 NULL, s, NULL, true);
++        WACOM_LOG("chardev backend attached");
++    }
++
++    WACOM_LOG("realized (mode=%d)", s->mode);
+ }
+ 
++static const Property usb_wacom_properties[] = {
++    DEFINE_PROP_CHR("chardev", USBWacomState, cs),
++};
++
+ static const VMStateDescription vmstate_usb_wacom = {
+     .name = "usb-wacom",
+     .unmigratable = 1,
+@@ -472,6 +651,7 @@ static void usb_wacom_class_init(ObjectClass *klass, const void *data)
+     set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
+     dc->desc = "QEMU PenPartner Tablet";
+     dc->vmsd = &vmstate_usb_wacom;
++    device_class_set_props(dc, usb_wacom_properties);
+ }
+ 
+ static const TypeInfo wacom_info = {
+@@ -487,4 +667,4 @@ static void usb_wacom_register_types(void)
+     usb_legacy_register(TYPE_USB_WACOM, "wacom-tablet", NULL);
+ }
+ 
+-type_init(usb_wacom_register_types)
++type_init(usb_wacom_register_types)
+\ No newline at end of file

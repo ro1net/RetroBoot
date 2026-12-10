@@ -56,6 +56,14 @@
   "patches": [
     {
       "path": "emulator/g5/classicmac-g5-vga-resize.patch",
+      "sha256": "c9316cbcbfee7757bdb923f5c2edf3762a6350d1ec99e4b4a7ad62d85a57df66",
+      "purpose": "Patch to read a custom-built OpenTabletDriver plugin as a USB Wacom device",
+      "files": [
+        "hw/usb/dev-wacom.c"
+      ]
+    },
+    {
+      "path": "emulator/g5/classicmac-g5-vga-resize.patch",
       "sha256": "6788bb90377e57bc0aa5f60122c7e913d5f9711c6aa196a9e93b7a92cbbe8e5e",
       "purpose": "ClassicMac 5.2.5 QEXT host-resize support for VGA/virtio-vga on Power Mac G5",
       "files": [
